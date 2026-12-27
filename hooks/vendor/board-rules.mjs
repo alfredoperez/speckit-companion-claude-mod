@@ -7,9 +7,14 @@ var STEP_NAMES = [
   "plan",
   "tasks",
   "analyze",
+  "checklist",
   "implement",
   "converge"
 ];
+var SIDE_STEPS = ["clarify", "analyze", "checklist"];
+function isSideStep(step) {
+  return SIDE_STEPS.includes(step);
+}
 var STATUSES = [
   "draft",
   "specifying",
@@ -32,6 +37,7 @@ var STEP_STATUS = {
   implement: { inFlight: "implementing", completed: "implemented" }
 };
 var DEFAULT_PIPELINE_STEPS = ["specify", "plan", "tasks", "implement"];
+var REQUIREMENTS_CHECK_RUNS = ["worker", "session", "skipped"];
 var SpecStatuses = {
   ACTIVE: "active",
   TASKS_DONE: "tasks-done",
@@ -39,8 +45,20 @@ var SpecStatuses = {
   COMPLETED: "completed",
   ARCHIVED: "archived"
 };
+var CHECKS_RUNNING = {
+  label: "Checks running",
+  line: "All tasks done. Checks and review still running"
+};
 function isStepLevelEntry(e) {
   return e.substep == null && e.task == null;
+}
+function entryKind(e) {
+  if (e.kind === "start" || e.kind === "complete") return e.kind;
+  const from = e.from;
+  if (from?.step === e.step && (from?.substep ?? null) === (e.substep ?? null)) {
+    return "complete";
+  }
+  return "start";
 }
 function isTerminalStatus(status) {
   return status === SpecStatuses.COMPLETED || status === SpecStatuses.ARCHIVED;
@@ -48,6 +66,7 @@ function isTerminalStatus(status) {
 function isStepCompleted(step, currentStep, stepHistory) {
   const entry = stepHistory[step];
   if (entry?.completedAt) return true;
+  if (isSideStep(step)) return false;
   const stepIdx = STEP_NAMES.indexOf(step);
   const currentIdx = STEP_NAMES.indexOf(currentStep);
   if (stepIdx >= 0 && currentIdx >= 0 && stepIdx < currentIdx) return true;
@@ -130,11 +149,55 @@ var TRUSTED_BOUNDARY_WRITERS = /* @__PURE__ */ new Set(["extension", "cli", "der
 function isTrustedBoundaryWriter(by) {
   return by !== void 0 && TRUSTED_BOUNDARY_WRITERS.has(by);
 }
+var SIDE_RUN_MAX_MS = 60 * 6e4;
+function checksStillRunning(ctx, now = Date.now()) {
+  if (ctx?.status !== SpecStatuses.IMPLEMENTED || !Array.isArray(ctx.history)) return false;
+  const history = ctx.history.filter(Boolean);
+  const last = history.filter((e) => isStepLevelEntry(e) && (e.step === "implement" || e.step === "converge")).at(-1);
+  if (last?.step !== "implement" || entryKind(last) !== "start") return false;
+  const touched = history.filter((e) => e.step === "implement").at(-1);
+  return now - Date.parse(touched.at) <= SIDE_RUN_MAX_MS;
+}
+function sideStepRuns(history, step, now = Date.now()) {
+  const runs = [];
+  let open = null;
+  for (const t of history) {
+    if (!isStepLevelEntry(t)) continue;
+    const isStart = entryKind(t) === "start";
+    if (t.step !== step) {
+      if (open && isStart && !isSideStep(t.step)) {
+        open.completedAt = t.at;
+        open = null;
+      }
+    } else if (isStart) {
+      if (open) open.completedAt = t.at;
+      open = { startedAt: t.at, completedAt: null, by: t.by, trusted: false };
+      runs.push(open);
+    } else if (open) {
+      open.completedAt = t.at;
+      open.trusted = isTrustedBoundaryWriter(open.by) && isTrustedBoundaryWriter(t.by) && Date.parse(t.at) > Date.parse(open.startedAt);
+      open = null;
+    } else if (runs.length === 0) {
+      runs.push({ startedAt: t.at, completedAt: t.at, by: t.by, trusted: false });
+    }
+  }
+  if (open && now - Date.parse(open.startedAt) > SIDE_RUN_MAX_MS) open.completedAt = open.startedAt;
+  return runs;
+}
 function deriveStepHistory(transitions, currentStep, status) {
+  const out = derivePipelineHistory((transitions ?? []).filter((t) => !isSideStep(t.step)), currentStep, status, checksStillRunning({ status, history: transitions }));
+  for (const step of SIDE_STEPS) {
+    const last = sideStepRuns(transitions ?? [], step).at(-1);
+    if (last) out[step] = { startedAt: last.startedAt, completedAt: last.completedAt, durationTrusted: last.trusted };
+  }
+  return out;
+}
+function derivePipelineHistory(transitions, currentStep, status, checksRunning) {
   const out = {};
-  if (!transitions || transitions.length === 0) return out;
+  if (transitions.length === 0) return out;
   const deduped = dedupeConsecutive(transitions);
   const isTerminal = isTerminalStatus(status);
+  const buildStopped = status === SpecStatuses.IMPLEMENTED && !checksRunning;
   const groups = groupStepsInOrder(deduped);
   for (let i = 0; i < groups.length; i++) {
     const g = groups[i];
@@ -171,7 +234,7 @@ function deriveStepHistory(transitions, currentStep, status) {
     } else if (ownCompletion) {
       closeEntry = ownCompletion;
       completedAt = closeEntry.at;
-    } else if (isLastSeen && isCurrent && isTerminal) {
+    } else if (isLastSeen && isCurrent && (isTerminal || buildStopped && g.step === "implement")) {
       closeEntry = g.transitions[g.transitions.length - 1];
       completedAt = closeEntry.at;
     } else if (isLastSeen && isCurrent) {
@@ -301,7 +364,7 @@ function* proseLines(content) {
 }
 function* proseLinePairs(content) {
   let openFence = null;
-  for (const rawLine of content.split("\n")) {
+  for (const rawLine of content.split(/\r?\n/)) {
     const fence = rawLine.match(FENCE_PATTERN)?.[1];
     if (openFence) {
       if (fence && fence[0] === openFence[0] && fence.length >= openFence.length) openFence = null;
@@ -351,6 +414,127 @@ function clarificationsIn(markdown) {
     if (question) questions.push(question);
   }
   return questions;
+}
+function checkOutcome(check) {
+  if (check.source !== "derived") return "reported";
+  if (check.exitCode === void 0) return "ran";
+  return check.exitCode === 0 ? "passed" : "failed";
+}
+var ORDER = ["failed", "passed", "ran", "reported"];
+function checkCounts(checks) {
+  const counts = { failed: 0, passed: 0, ran: 0, reported: 0 };
+  for (const check of checks) counts[checkOutcome(check)]++;
+  return counts;
+}
+function checksSummary(checks) {
+  const counts = checkCounts(checks);
+  return ORDER.filter((o) => counts[o] > 0).map((o) => `${counts[o]} ${o}`).join(" \xB7 ");
+}
+var HOME = /(?<![\w.-])(?:(?:[A-Za-z]:|\/[a-z])?\/Users\/[^/\\\s:'"]+|\/home\/[^/\\\s:'"]+(?=\/)|[A-Za-z]:\\Users\\(?:[^\\/:&'"\n]+(?=\\)|[^\\/\s:'"]+))/g;
+function withoutHomeFolder(text) {
+  return text.replace(HOME, "~");
+}
+var PATH_SHOWN = 7;
+var BESIDE_OPEN = 2;
+var folderName = (spec) => spec.folder.split(/[\\/]/).filter(Boolean).pop() ?? "";
+var specNumber = (spec) => /^\d{1,6}(?=[-_]|$)/.exec(folderName(spec))?.[0];
+function byAge(a, b) {
+  const order = (s) => Number(/^\d+(?=[-_]|$)/.exec(folderName(s))?.[0] ?? Infinity);
+  const [x, y] = [order(a), order(b)];
+  return x === y ? folderName(a).localeCompare(folderName(b)) : x - y;
+}
+var isDone = (status) => status === "completed" || status === "archived";
+var slicesDone = (statuses) => statuses.filter(isDone).length;
+var nextSlice = (slices) => slices.find((slice) => !isDone(slice.status));
+function layoutSpecChain(chain) {
+  const specs = [...chain.specs].sort(byAge);
+  const byFolder = new Map(specs.map((s) => [s.folder, s]));
+  const open = byFolder.get(chain.open);
+  if (!open) return [];
+  const placed = /* @__PURE__ */ new Set([open]);
+  const take = (spec) => {
+    placed.add(spec);
+    return spec;
+  };
+  const free = (spec) => spec && !placed.has(spec) ? spec : void 0;
+  const target = (folder) => folder === void 0 ? void 0 : byFolder.get(folder);
+  const path = [open];
+  for (let at = open, prev; prev = free(target(at.supersedes)) ?? free(target(at.extends)); at = prev) path.unshift(take(prev));
+  for (let at = open, next; next = specs.filter((s) => free(s) && s.supersedes === at.folder).pop() ?? specs.filter((s) => free(s) && s.extends === at.folder).pop(); at = next) path.push(take(next));
+  const collect = (start) => {
+    const found = [take(start)];
+    for (const at of found) {
+      for (const s of specs) {
+        const joined = s.folder === at.extends || s.folder === at.supersedes || s.extends === at.folder || s.supersedes === at.folder;
+        if (joined && free(s)) found.push(take(s));
+      }
+    }
+    return found.sort(byAge);
+  };
+  const ref = (spec) => specNumber(spec) ?? spec.name;
+  const toRow = (spec, folded) => {
+    const [replaces, extended] = [spec.supersedes, spec.extends].map((f) => target(f)).map((to) => to === folded ? void 0 : to);
+    const words = [
+      ...replaces ? [`Replaces ${ref(replaces)}`] : [],
+      ...extended ? [`${replaces ? "extends" : "Extends"} ${ref(extended)}`] : []
+    ];
+    return {
+      kind: "spec",
+      spec,
+      number: spec.isSpec || spec === open ? specNumber(spec) : void 0,
+      links: words.join(", "),
+      replaced: specs.some((s) => s.supersedes === spec.folder),
+      above: target(spec.supersedes) ? "replaces" : target(spec.extends) ? "extends" : void 0
+    };
+  };
+  const steps = path.map((spec, i) => {
+    const parent = free(target(spec.supersedes)) ?? free(target(spec.extends));
+    const earlier = parent ? collect(parent) : [];
+    const later = specs.filter((s) => s.extends === spec.folder || s.supersedes === spec.folder).flatMap((s) => free(s) ? collect(s) : []).sort(byAge);
+    const prev = path[i - 1];
+    const above = prev && (spec.supersedes === prev.folder ? "replaces" : "extends");
+    return { spec, parent, earlier, later, above };
+  });
+  const openAt = path.indexOf(open);
+  const shown = (i) => path.length <= PATH_SHOWN || i === 0 || i === path.length - 1 || Math.abs(i - openAt) <= BESIDE_OPEN;
+  const items = [];
+  for (let i = 0; i < steps.length; i++) {
+    let end = i;
+    while (!shown(end)) end++;
+    if (end - i > 1) {
+      const rows = steps.slice(i, end).flatMap((s) => [...s.earlier, s.spec, ...s.later]).map((s) => toRow(s));
+      items.push({ kind: "fold", text: `${rows.length} specs in between`, rows, line: "gap" });
+      i = end;
+    }
+    const { spec, parent, earlier, later, above } = steps[i];
+    const below = steps[i + 1]?.above;
+    if (parent) {
+      const verb = spec.supersedes === parent.folder ? "replaces" : "extends";
+      const others = earlier.length - 1;
+      const what = others ? `${ref(parent)} and its ${others} linked spec${others === 1 ? "" : "s"}` : "1 earlier spec";
+      items.push({ kind: "fold", text: `${ref(spec)} also ${verb} ${what}`, rows: earlier.map((s) => s === parent ? { ...toRow(s), above: verb } : toRow(s)), line: above });
+    }
+    items.push({ ...toRow(spec, parent), above, below });
+    if (later.length) {
+      const verb = later.every((s) => s.extends === spec.folder) ? "extend" : later.every((s) => s.supersedes === spec.folder) ? "replace" : "branch from";
+      const count = later.length === 1 ? `1 more spec ${verb}s` : `${later.length} more specs ${verb}`;
+      items.push({ kind: "fold", text: `${count} ${ref(spec)}`, rows: later.map((s) => toRow(s)), line: below });
+    }
+  }
+  return items;
+}
+var recordedFolder = (value) => typeof value === "string" && value.trim().replace(/[\\/]+$/, "") || void 0;
+function recordChain(record) {
+  const links = { extends: recordedFolder(record.extends), supersedes: recordedFolder(record.supersedes) };
+  const folders = [...new Set([links.supersedes, links.extends].filter((f) => f !== void 0))];
+  if (folders.length === 0) return void 0;
+  return {
+    open: "",
+    specs: [
+      ...folders.map((folder) => ({ folder, name: folder })),
+      { folder: "", name: record.specName ?? "This spec", status: record.status, ...links }
+    ]
+  };
 }
 function asString(v) {
   return typeof v === "string" && v.length > 0 ? v : void 0;
@@ -423,18 +607,35 @@ function pickDecisions(ctx) {
     };
   });
 }
+function pickFilesModified(ctx) {
+  const files = new Set(coerceNameList(ctx.files_modified));
+  for (const task of Object.values(pickRecord(ctx.task_summaries) ?? {})) {
+    for (const file of coerceNameList(task?.files)) files.add(file);
+  }
+  return files.size > 0 ? [...files] : void 0;
+}
+function pickPullRequest(ctx) {
+  const url = optString(ctx.prUrl)?.trim();
+  if (!url || !/^https?:\/\/\S+$/i.test(url)) return {};
+  const number = asNumber(ctx.prNumber) ?? Number(/\/(?:pull|merge_requests)\/(\d+)/.exec(url)?.[1]);
+  return { prUrl: url, prNumber: number || void 0 };
+}
 function hexSha(v) {
   return typeof v === "string" && /^[0-9a-f]{7,64}$/.test(v) ? v : void 0;
+}
+function homeless(v) {
+  const text = optString(v);
+  return text && withoutHomeFolder(text);
 }
 function pickVerified(ctx) {
   const raw = pickEntryList(ctx.verified, "what");
   return raw?.map((e) => {
-    const warnings = coerceNameList(e.warnings);
+    const warnings = coerceNameList(e.warnings).map(withoutHomeFolder);
     const derived = e.source === "derived";
     return {
       what: e.what,
-      result: optString(e.result),
-      command: optString(e.command),
+      result: homeless(e.result),
+      command: homeless(e.command),
       warnings: warnings.length > 0 ? warnings : void 0,
       source: derived ? "derived" : void 0,
       exitCode: derived && typeof e.exitCode === "number" ? e.exitCode : void 0,
@@ -468,12 +669,31 @@ function pickCoverage(ctx) {
   rows.sort((a, b) => a.req.localeCompare(b.req, void 0, { numeric: true }));
   return rows;
 }
+function markMissingTests(rows, exists) {
+  if (!rows) {
+    return rows;
+  }
+  return rows.map((row) => {
+    const paths = row.tests.filter(looksLikePath);
+    if (paths.length === 0) {
+      return row;
+    }
+    const missing = paths.filter((p) => !exists(stripTestSuffix(p)));
+    return missing.length ? { ...row, missingTests: missing } : row;
+  });
+}
+function looksLikePath(ref) {
+  return /[\\/]/.test(ref) && /\.[a-z]{2,4}$/i.test(ref.split("::")[0].split("#")[0].trim());
+}
+function stripTestSuffix(ref) {
+  return ref.split("::")[0].split("#")[0].trim();
+}
 function pickClassification(ctx) {
   const v = ctx.classification;
   if (!v || typeof v !== "object" || Array.isArray(v)) return void 0;
   const e = v;
   if (typeof e.verdict !== "string") return void 0;
-  return e;
+  return v;
 }
 var RISK_TIERS = ["low", "normal", "high"];
 function pickRisk(ctx) {
@@ -489,6 +709,13 @@ function pickRisk(ctx) {
   }
   return out;
 }
+function pickRequirementsCheck(ctx) {
+  const v = ctx.requirements_check;
+  if (!v || typeof v !== "object" || Array.isArray(v)) return void 0;
+  const e = v;
+  const ran = REQUIREMENTS_CHECK_RUNS.find((r) => r === e.ran);
+  return ran && { ran, worker_left: optString(e.worker_left) };
+}
 function pickConcerns(ctx) {
   const v = ctx.concerns;
   if (!Array.isArray(v) || v.length === 0) return void 0;
@@ -499,7 +726,14 @@ function pickConcerns(ctx) {
     } else if (entry && typeof entry === "object") {
       const e = entry;
       if (typeof e.note === "string") {
-        out.push({ task: typeof e.task === "string" ? e.task : void 0, note: e.note });
+        const r = e.resolved;
+        const how = r && typeof r === "object" ? optString(r.how) : void 0;
+        out.push({
+          task: optString(e.task),
+          step: optString(e.step),
+          note: e.note,
+          ...how && { resolved: { how, by: optString(r.by), at: optTime(r.at) } }
+        });
       }
     }
   }
@@ -569,7 +803,8 @@ function deriveStepBadges(ctx, stepHistory = deriveStepHistory(ctx.history ?? []
   const out = {};
   const names = /* @__PURE__ */ new Set([...STEP_NAMES, ...(workflowSteps ?? []).map((s) => s.name)]);
   for (const step of names) {
-    if (isStepCompleted(step, ctx.currentStep, stepHistory)) {
+    const partBuilt2 = step === "implement" && ctx.currentStep === "implement" && ctx.status === "implementing";
+    if (!partBuilt2 && isStepCompleted(step, ctx.currentStep, stepHistory)) {
       out[step] = "completed";
     } else {
       const entry = stepHistory[step];
@@ -599,7 +834,6 @@ function deriveActiveSubstep(ctx, stepHistory = deriveStepHistory(ctx.history ??
     const active = entry?.substeps?.find((s) => !s.completedAt);
     if (active) return { step, name: active.name };
   }
-  if (ctx.progress) return { step: ctx.currentStep, name: ctx.progress };
   return null;
 }
 function deriveViewerState(ctx, activeStep = ctx.currentStep, workflowSteps, converge, buildFooter) {
@@ -608,6 +842,7 @@ function deriveViewerState(ctx, activeStep = ctx.currentStep, workflowSteps, con
   return {
     status: ctx.status,
     activeStep,
+    checksRunning: checksStillRunning(ctx),
     steps: deriveStepBadges(ctx, stepHistory, workflowSteps),
     pulse: derivePulse(ctx, stepHistory),
     highlights: deriveHighlights(ctx, stepHistory),
@@ -621,9 +856,8 @@ function deriveViewerState(ctx, activeStep = ctx.currentStep, workflowSteps, con
     taskSummaries: pickRecord(ctx.task_summaries),
     decisions: pickDecisions(ctx),
     concerns: pickConcerns(ctx),
-    filesModified: asStringArray(ctx.files_modified),
-    prUrl: asString(ctx.prUrl),
-    prNumber: asNumber(ctx.prNumber),
+    filesModified: pickFilesModified(ctx),
+    ...pickPullRequest(ctx),
     checkpointStatus: pickCheckpointStatus(ctx),
     stepSummaries: pickRecord(ctx.step_summaries),
     reviewComments: pickReviewComments(ctx),
@@ -633,6 +867,12 @@ function deriveViewerState(ctx, activeStep = ctx.currentStep, workflowSteps, con
     source: optString(ctx.source),
     extends: optString(ctx.extends),
     supersedes: optString(ctx.supersedes),
+    specChain: recordChain({
+      specName: optString(ctx.specName),
+      status: optString(ctx.status),
+      extends: optString(ctx.extends),
+      supersedes: optString(ctx.supersedes)
+    }),
     amendments: pickAmendments(ctx),
     expectations: asStringArray(ctx.expectations),
     context: asStringArray(ctx.context),
@@ -640,8 +880,237 @@ function deriveViewerState(ctx, activeStep = ctx.currentStep, workflowSteps, con
     coverage: pickCoverage(ctx),
     classification: pickClassification(ctx),
     risk: pickRisk(ctx),
+    requirementsCheck: pickRequirementsCheck(ctx),
+    leastSure: optString(ctx.least_sure),
     converge
   };
+}
+function coverageState(row) {
+  if (row.missingTests?.length) return "missing";
+  if (row.weak) return "weak";
+  if (row.tests.length > 0) return "tested";
+  return row.assumes ? "assumed" : "untraced";
+}
+function isTraced(row) {
+  return coverageState(row) !== "untraced";
+}
+function checksFact(checks) {
+  const { failed, passed, ran, reported } = checkCounts(checks);
+  const run = failed + passed + ran;
+  const noun = (n) => `${n} check${n === 1 ? "" : "s"}`;
+  if (failed > 0) return { value: run === failed ? `${noun(failed)} failed` : `${failed} of ${noun(run)} failed`, warning: true };
+  const stale = checks.filter((v) => (v.changedSince ?? 0) > 0).length;
+  if (passed > 0) return { value: `${noun(passed)} passed${stale > 0 ? `, ${stale} out of date` : ""}`, warning: stale > 0 };
+  if (ran > 0) return { value: `${noun(ran)} ran`, warning: false };
+  return { value: `${noun(reported)} reported`, warning: false };
+}
+function heroStats(state) {
+  const stats = {};
+  if (state.coverage && state.coverage.length > 0) {
+    stats.coverageTotal = state.coverage.length;
+    stats.covered = state.coverage.filter(isTraced).length;
+    stats.assumed = state.coverage.filter((row) => coverageState(row) === "assumed").length;
+  }
+  if (state.verified && state.verified.length > 0) {
+    stats.checks = checksFact(state.verified);
+  }
+  const open = (state.concerns ?? []).filter((c) => !c.resolved).length;
+  if (open > 0) stats.concerns = open;
+  let trusted = 0;
+  for (const entry of Object.values(state.stepHistory ?? {})) {
+    if (!entry.durationTrusted || !entry.completedAt) continue;
+    const span = new Date(entry.completedAt).getTime() - new Date(entry.startedAt).getTime();
+    if (Number.isFinite(span) && span > 0) trusted += span;
+  }
+  if (trusted > 0) stats.trustedActiveMs = trusted;
+  return stats;
+}
+var OPEN_DECIDE = /\bDecide\W.*?\[NEEDS CLARIFICATION:?\s*((?:[^[\]]|\[[^[\]]*\])*)/i;
+var RULE = /follow the rule or make an exception/i;
+var LETTER = /(?:^|\s)([A-F])[.)]\s+/;
+function parseQuestion(raw) {
+  const text = raw.replace(/\s+/g, " ").trim();
+  if (RULE.test(text)) return { question: text, answers: ["Follow the rule", "Make an exception"] };
+  const parts = text.split(LETTER);
+  const inOrder = parts.length >= 5 && parts.every((part, i) => i % 2 === 0 || part === String.fromCharCode(65 + (i - 1) / 2));
+  if (!inOrder) return { question: text, answers: [] };
+  return { question: parts[0].trim(), answers: parts.filter((_, i) => i > 0 && i % 2 === 0).map((a) => a.replace(/[\s·;,.]+$/, "")) };
+}
+function planQuestionOf(plan) {
+  const open = OPEN_DECIDE.exec(plan);
+  return open ? parseQuestion(open[1]) : void 0;
+}
+var CHECK_RAN = {
+  worker: "Reported as done by a second assistant that did not write the code.",
+  session: "Reported as done by the assistant that wrote the code.",
+  skipped: "Reported as skipped."
+};
+function requirementsCheckLine(check) {
+  return CHECK_RAN[check.ran] + (check.worker_left ? ` A second assistant tried first, failed and left: ${check.worker_left}` : "");
+}
+var REVIEW_FIELD_LABELS = {
+  problem: "Problem",
+  unknown: "Biggest unknown",
+  assumption: "Check this assumption",
+  decide: "Decide",
+  risky: "Riskiest file",
+  mustnot: "Must not break"
+};
+var FIELDS = [["problem", "understand"], ["unknown", "understand"], ["assumption", "understand"], ["decide", "solve"], ["risky", "solve"], ["mustnot", "solve"]].map(([id, kind]) => ({ id, label: REVIEW_FIELD_LABELS[id], kind }));
+var FIELD_LINE = new RegExp(`^\\s*(?:[-*+]\\s+)?\\*{0,2}(${FIELDS.map((f) => f.label).join("|")})\\*{0,2}\\s*:\\s*\\*{0,2}\\s*(.*)$`, "i");
+var ACRONYMS = {
+  cli: "CLI",
+  api: "API",
+  ui: "UI",
+  ux: "UX",
+  id: "ID",
+  url: "URL",
+  uri: "URI",
+  css: "CSS",
+  html: "HTML",
+  json: "JSON",
+  yaml: "YAML",
+  md: "MD",
+  ai: "AI",
+  sdk: "SDK",
+  pr: "PR",
+  db: "DB",
+  ide: "IDE",
+  npm: "npm",
+  ci: "CI",
+  cd: "CD",
+  io: "IO",
+  os: "OS",
+  sql: "SQL",
+  http: "HTTP",
+  https: "HTTPS",
+  vscode: "VS Code"
+};
+function caseWord(word) {
+  const lower = word.toLowerCase();
+  const acronym = Object.prototype.hasOwnProperty.call(ACRONYMS, lower) ? ACRONYMS[lower] : void 0;
+  if (acronym) {
+    return acronym;
+  }
+  return word.charAt(0).toUpperCase() + word.slice(1);
+}
+function toDisplayCase(name) {
+  const words = name.replace(/[-_]+/g, " ").split(/\s+/).filter(Boolean);
+  if (words.length === 0) {
+    return name.trim();
+  }
+  const out = [];
+  for (let i = 0; i < words.length; i++) {
+    const lower = words[i].toLowerCase();
+    if (lower === "vs" && words[i + 1]?.toLowerCase() === "code") {
+      out.push("VS", "Code");
+      i++;
+      continue;
+    }
+    out.push(caseWord(words[i]));
+  }
+  return out.join(" ");
+}
+function deriveSpecName(specDir) {
+  const slug = specDir.split(/[\\/]/).filter(Boolean).pop() ?? "";
+  const withoutPrefix = slug.replace(/^\d+[-_]/, "");
+  return withoutPrefix.split(/[-_]/).map((word) => word.charAt(0).toUpperCase() + word.slice(1)).join(" ");
+}
+function resolveSpecDisplayName(specName, specDir, heading) {
+  const recorded = typeof specName === "string" && specName.trim();
+  if (recorded) {
+    return toDisplayCase(recorded);
+  }
+  const docHeading = heading?.trim();
+  if (docHeading) {
+    return docHeading;
+  }
+  return toDisplayCase(deriveSpecName(specDir));
+}
+function indexSpecs(specs, locate) {
+  const index = { locate, byPlace: /* @__PURE__ */ new Map(), byName: /* @__PURE__ */ new Map() };
+  for (const spec of specs) {
+    const place = locate(spec.path);
+    if (place) index.byPlace.set(place, spec);
+    index.byName.set(spec.name, [...index.byName.get(spec.name) ?? [], spec]);
+  }
+  return index;
+}
+function resolveSpecLink(index, value) {
+  const raw = typeof value === "string" ? value.trim() : "";
+  if (!raw || /^[a-z][a-z0-9+.-]+:/i.test(raw)) return void 0;
+  const place = index.locate(raw);
+  const byPath = place ? index.byPlace.get(place) : void 0;
+  if (byPath) return byPath;
+  const named = index.byName.get(raw.replace(/[\\/]+$/, ""));
+  return named?.length === 1 ? named[0] : void 0;
+}
+function buildChainNodes(index, entries) {
+  const nodes = /* @__PURE__ */ new Map();
+  const outside = [];
+  for (const { spec, name, ctx } of entries) {
+    const link = (value) => {
+      const raw = recordedFolder(value);
+      const found = resolveSpecLink(index, raw)?.path;
+      if (raw && !found) outside.push(raw);
+      return found === spec.path ? void 0 : found ?? raw;
+    };
+    const beside = typeof ctx?.parent === "string" ? `${spec.path.slice(0, -spec.name.length)}${ctx.parent.trim()}` : void 0;
+    const parent = (resolveSpecLink(index, beside) ?? resolveSpecLink(index, ctx?.parent))?.path;
+    nodes.set(spec.path, { folder: spec.path, name, isSpec: true, ...parent && parent !== spec.path ? { parent } : {}, status: typeof ctx?.status === "string" ? ctx.status : void 0, extends: link(ctx?.extends), supersedes: link(ctx?.supersedes) });
+  }
+  for (const folder of outside) if (!nodes.has(folder)) nodes.set(folder, { folder, name: folder });
+  return nodes;
+}
+function chainOf(nodes, open) {
+  const joined = /* @__PURE__ */ new Map();
+  const join = (a, b) => joined.set(a, (joined.get(a) ?? /* @__PURE__ */ new Set()).add(b));
+  for (const node of nodes.values()) {
+    for (const other of [node.extends, node.supersedes]) {
+      if (other === void 0) continue;
+      join(node.folder, other);
+      join(other, node.folder);
+    }
+  }
+  const found = /* @__PURE__ */ new Set([open]);
+  for (const folder of found) joined.get(folder)?.forEach((f) => found.add(f));
+  const specs = [...found].flatMap((f) => nodes.get(f) ?? []);
+  return specs.length > 1 ? { open, specs } : void 0;
+}
+function isRoadmapParent(record) {
+  return pickDecisions(record)?.some((d) => d.id === "roadmap" && d.why?.startsWith("Split into: ")) ?? false;
+}
+function roadmapOf(nodes, open) {
+  const parent = nodes.get(nodes.get(open)?.parent ?? open);
+  if (!parent || parent.parent) return void 0;
+  const slices = [...nodes.values()].filter((node) => node.parent === parent.folder).sort(byAge);
+  return slices.length > 0 ? { open, parent, slices } : void 0;
+}
+function earlierDecisions(index, self, ctx, read) {
+  const out = [];
+  for (const relation of ["extends", "supersedes"]) {
+    const target = resolveSpecLink(index, ctx[relation]);
+    if (!target || target.path === self || out.some((e) => e.folder === target.path)) continue;
+    try {
+      const earlier = read(target);
+      const decisions = earlier && pickDecisions(earlier);
+      if (decisions) out.push({ folder: target.path, name: resolveSpecDisplayName(earlier.specName, target.name), relation, decisions });
+    } catch {
+    }
+  }
+  return out;
+}
+function linksOf(open, specs, locate) {
+  const index = indexSpecs(specs, locate);
+  const nodes = buildChainNodes(index, specs.map((spec) => ({
+    spec,
+    name: resolveSpecDisplayName(spec.record?.specName, spec.name),
+    ctx: spec.record
+  })));
+  const self = resolveSpecLink(index, open);
+  if (!self) return null;
+  const earlier = earlierDecisions(index, self.path, self.record ?? {}, (spec) => spec.record);
+  return { specChain: chainOf(nodes, self.path), roadmap: roadmapOf(nodes, self.path), earlierDecisions: earlier.length > 0 ? earlier : void 0 };
 }
 
 // apps/copilot-canvas/com.github.copilot/extensions/speckit-companion/tasks.mjs
@@ -739,10 +1208,10 @@ function specStatusLabel(status) {
   if (!status) return "No record";
   return (Object.hasOwn(STATUS_LABELS, status) ? STATUS_LABELS[status] : null) ?? status.split("-").filter(Boolean).map((p) => p[0].toUpperCase() + p.slice(1)).join(" ");
 }
-function pickFeatureSpecName(folderName, fileNames) {
+function pickFeatureSpecName(folderName2, fileNames) {
   const named = fileNames.filter((n) => n.endsWith(NAMED_SPEC_SUFFIX)).sort();
   if (named.length > 0) {
-    const own = folderName.replace(/^\d+-/, "") + NAMED_SPEC_SUFFIX;
+    const own = folderName2.replace(/^\d+-/, "") + NAMED_SPEC_SUFFIX;
     return named.includes(own) ? own : named[0];
   }
   return "spec.md";
@@ -751,15 +1220,16 @@ function isSpecFolder(fileNames) {
   return fileNames.some((n) => n.endsWith(".md") || n === ".spec-context.json");
 }
 function parseSpecDirsSetting(raw) {
+  const dirs = parseSettings(raw)?.["speckit.specDirectories"];
+  return Array.isArray(dirs) && dirs.length > 0 ? dirs.filter((d) => typeof d === "string" && !/[*?[\]{}]/.test(d)) : null;
+}
+function parseSettings(raw) {
   try {
     const settings = JSON.parse(raw.replace(/^\s*\/\/.*$/gm, "").replace(/,(\s*[}\]])/g, "$1"));
-    const dirs = settings["speckit.specDirectories"];
-    if (Array.isArray(dirs) && dirs.length > 0) {
-      return dirs.filter((d) => typeof d === "string" && !/[*?[\]{}]/.test(d));
-    }
+    return settings && typeof settings === "object" ? settings : null;
   } catch {
+    return null;
   }
-  return null;
 }
 function parseSpecContext(text) {
   if (typeof text !== "string") return null;
@@ -776,10 +1246,13 @@ function deriveStepBadges2(ctx) {
   const [reached, inFlight] = typeof ctx?.status === "string" && Object.hasOwn(STATUS_REACH, ctx.status) ? STATUS_REACH[ctx.status] : [0, null];
   const currentIdx = PIPELINE_STEPS.indexOf(ctx?.currentStep);
   const badges = {};
+  const checksRunning = checksStillRunning(ctx);
   PIPELINE_STEPS.forEach((step, idx) => {
     const entries = history.filter((e) => e?.step === step);
-    const finished = entries.some((e) => e.kind === "complete" && isStepLevel(e));
-    if (finished || idx < reached || currentIdx >= 0 && idx < currentIdx) {
+    const finished = !(step === "implement" && ctx?.status === "implementing") && entries.some((e) => e.kind === "complete" && isStepLevel(e));
+    if (checksRunning && step === "implement") {
+      badges[step] = "in-progress";
+    } else if (finished || idx < reached || currentIdx >= 0 && idx < currentIdx) {
       badges[step] = "completed";
     } else if (inFlight === step || step === ctx?.currentStep && entries.length > 0 && !TERMINAL.has(ctx?.status)) {
       badges[step] = "in-progress";
@@ -831,9 +1304,11 @@ function statusFromSteps(steps) {
   return last ? DONE_STATUS[last] : "draft";
 }
 function withRunningStep(row, step) {
+  if (step === "implement" && row.checksRunning) return row;
+  if (step === "converge") return { ...row, next: null, checksRunning: false, converging: true };
   const steps = { ...row.steps, [step]: "in-progress" };
   const status = RUNNING_STATUS[step];
-  return { ...row, steps, status, statusLabel: specStatusLabel(status), done: false };
+  return { ...row, planQuestion: null, checksRunning: false, next: null, steps, status, statusLabel: specStatusLabel(status), done: false };
 }
 function stepEvidence(row, step) {
   if (step === "implement") return Boolean(row.tasks && row.tasks.total > 0 && row.tasks.checked === row.tasks.total);
@@ -862,7 +1337,32 @@ function reconcileSteps(ctx, recorded, fromFiles, recordLive) {
   const steps = recordLive ? fillFromFiles(ctx, recorded, fromFiles) : filesLead(recorded, fromFiles);
   return PIPELINE_STEPS.every((step) => steps[step] === recorded[step]) ? null : steps;
 }
-function buildSpecRow({ id, ctx, specText, files, written = null, tasksText, updatedAt, recordLive = true }) {
+function addedByConvergeAreBuilt(tasksText) {
+  const phases = phaseProgress(tasksText ?? "");
+  return phases.some((phase) => /\bConvergence$/.test(phase.name)) && phases.every((phase) => phase.checked === phase.total);
+}
+function nextStep({ done, planQuestion, converging, steps, tasks, paused }) {
+  if (paused && tasks && tasks.checked < tasks.total) return "implement";
+  if (done || planQuestion || converging || PIPELINE_STEPS.some((step) => steps[step] === "in-progress")) return null;
+  const pending = PIPELINE_STEPS.find((step) => steps[step] !== "completed");
+  if (pending) return pending;
+  return tasks && tasks.checked < tasks.total ? "implement" : "converge";
+}
+function partBuilt(ctx) {
+  try {
+    return ctx?.status === "implementing" && Boolean(stepTiming(ctx).implement?.completedAt);
+  } catch {
+    return false;
+  }
+}
+function isConverging(ctx) {
+  try {
+    return phaseTimings(ctx).phases.some((phase) => phase.step === "converge" && phase.inFlight);
+  } catch {
+    return false;
+  }
+}
+function buildSpecRow({ id, ctx, specText, files, written = null, tasksText, planText = null, updatedAt, recordLive = true }) {
   const name = id.split("/").pop();
   const tasks = tasksText != null ? countTaskCheckboxes(tasksText) : null;
   const present = written ?? { spec: Boolean(files.spec), plan: Boolean(files.plan), tasks: Boolean(files.tasks) };
@@ -871,23 +1371,34 @@ function buildSpecRow({ id, ctx, specText, files, written = null, tasksText, upd
   const reconciled = ctx ? reconcileSteps(ctx, recorded, fromFiles, recordLive) : null;
   const steps = reconciled ?? recorded ?? fromFiles;
   const recordedStatus = typeof ctx?.status === "string" ? ctx.status : null;
-  const status = reconciled && !TERMINAL.has(recordedStatus) ? statusFromSteps(steps) : recordedStatus;
+  const reached = reconciled && !TERMINAL.has(recordedStatus) ? statusFromSteps(steps) : recordedStatus;
+  const status = !recordLive && reached === "implemented" && addedByConvergeAreBuilt(tasksText) ? "completed" : reached;
   const history = Array.isArray(ctx?.history) ? ctx.history : [];
   const lastActivity = history.reduce((max, e) => typeof e?.at === "string" && e.at > max ? e.at : max, "") || null;
   const done = status ? TERMINAL.has(status) : steps.implement === "completed";
+  const planQuestion = planText && !done && steps.tasks === "not-started" ? planQuestionOf(planText) ?? null : null;
   const pendingReviews = Array.isArray(ctx?.reviewComments) ? ctx.reviewComments.filter((c) => c?.status !== "applied").length : 0;
+  const converging = Boolean(ctx) && !done && isConverging(ctx);
+  const checksRunning = steps.implement === "in-progress" && checksStillRunning(ctx);
+  const split = Boolean(ctx) && isRoadmapParent(ctx);
   return {
     id,
     name,
     number: name.match(/^(\d+)-/)?.[1] ?? null,
     local: name.startsWith("_"),
     title: typeof ctx?.specName === "string" && ctx.specName || firstHeading2(specText) || name,
+    planQuestion,
+    converging,
+    checksRunning,
+    split,
+    next: split ? null : nextStep({ done, planQuestion, converging, steps, tasks, paused: partBuilt(ctx) }),
     openQuestions: specText ? clarificationsIn(specText).length : 0,
     workflow: typeof ctx?.workflow === "string" ? ctx.workflow : null,
+    source: typeof ctx?.source === "string" ? ctx.source : null,
     branch: typeof ctx?.branch === "string" ? ctx.branch : null,
     hasContext: ctx != null,
     status,
-    statusLabel: specStatusLabel(status),
+    statusLabel: planQuestion ? "Waiting for you" : checksRunning ? CHECKS_RUNNING.label : specStatusLabel(status),
     currentStep: typeof ctx?.currentStep === "string" ? ctx.currentStep : null,
     steps,
     tasks,
@@ -939,30 +1450,62 @@ function phaseTimings(ctx) {
   return { phases, totalMs, measuredPhases: summary.measuredPhases, expectedPhases: summary.expectedPhases };
 }
 function timingSummaryText(timings) {
-  return timings.totalMs != null ? `${formatElapsed(timings.totalMs)} active` : `Timing coverage: ${timings.measuredPhases} of ${timings.expectedPhases} phases`;
+  return timings.totalMs != null ? `${formatElapsed(timings.totalMs)} active` : `Time recorded for ${timings.measuredPhases} of ${timings.expectedPhases} steps`;
+}
+var WINDOWED_EDITORS = ["code", "code-insiders", "codium", "cursor", "windsurf", "zed", "subl", "mate", "idea", "webstorm", "fleet"];
+var GOTO_EDITORS = ["code", "code-insiders", "codium", "cursor", "windsurf"];
+function editorCommands(path, env = {}, line = null) {
+  const commands = [];
+  const nameOf = (bin) => bin.split(/[\\/]/).pop().replace(/\.(exe|cmd)$/i, "");
+  const add = (bin, flags = []) => {
+    if (commands.some((c) => c[0] === bin)) return;
+    commands.push([bin, ...flags, ...line && GOTO_EDITORS.includes(nameOf(bin)) ? ["-g", `${path}:${line}`] : [path]]);
+  };
+  for (const set of [env.visual, env.editor]) {
+    const [bin, ...flags] = String(set ?? "").trim().split(/\s+/);
+    if (WINDOWED_EDITORS.includes(nameOf(bin))) add(bin, flags.filter((f) => f !== "-w" && f !== "--wait"));
+  }
+  if (/vscode|cursor/i.test(env.termProgram ?? "")) add(env.cursor || /cursor/i.test(env.termProgram) ? "cursor" : "code");
+  add("code");
+  add("open", ["-t"]);
+  if (!/\.desktop$/i.test(path)) add("xdg-open");
+  return commands;
 }
 export {
+  CHECKS_RUNNING,
   CONTEXT_WRITER,
   DEFAULT_SPEC_DIRS,
   PIPELINE_STEPS,
   buildSpecRow,
+  checksSummary,
   countTaskCheckboxes,
+  coverageState,
   currentTask,
   deriveBadgesFromFiles,
   deriveStepBadges2 as deriveStepBadges,
   deriveViewerState,
+  editorCommands,
   findSpec,
   formatElapsed,
+  heroStats,
   isSpecFolder,
   isWritten,
+  layoutSpecChain,
+  linksOf,
   listTasks,
+  markMissingTests,
+  nextSlice,
+  parseSettings,
   parseSpecContext,
   parseSpecDirsSetting,
   phaseProgress,
   phaseTimings,
   pickFeatureSpecName,
   recordLiveIn,
+  requirementsCheckLine,
+  slicesDone,
   sortSpecs,
+  specNumber,
   specStatusLabel,
   statusFromSteps,
   statusRank,

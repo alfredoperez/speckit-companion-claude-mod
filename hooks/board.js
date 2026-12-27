@@ -1,6 +1,8 @@
 // What the band, the pane and the text replies say, from rows the shared board rules built. No IO.
 
-import { PIPELINE_STEPS, currentTask, deriveViewerState, formatElapsed, listTasks, phaseTimings, stepTiming, timingSummaryText } from './vendor/board-rules.mjs'
+import { CHECKS_RUNNING, PIPELINE_STEPS, checksSummary, coverageState, currentTask, deriveViewerState, formatElapsed, heroStats, layoutSpecChain, listTasks, markMissingTests, nextSlice, phaseTimings, requirementsCheckLine, slicesDone, specNumber, stepTiming, timingSummaryText } from './vendor/board-rules.mjs'
+
+export { editorCommands } from './vendor/board-rules.mjs'
 
 const SEP = ' · '
 // Optional Spec Kit phases, in the order they run around the pipeline; other history steps are not phases.
@@ -45,17 +47,20 @@ export function bandParts(row, ctx, folder, now, settledAt = null) {
   const live = step => (step ? { text: `${cap(step)} running`, running: true } : null)
   const upNext = step => (step ? { text: `${cap(step)} next`, running: false, next: true } : null)
   const count = fact(counted ? `Tasks ${tasks.checked}/${tasks.total}` : null)
+  if (row.checksRunning) return [{ text: row.statusLabel, running: true }, count].filter(Boolean)
   if (row.done || steps.implement === 'completed') {
     const timings = ctx ? phaseTimings(ctx) : null
     // A phase after implement, such as converge, can still be running on a finished pipeline.
     const extra = timings?.phases.find(p => p.inFlight && STEP_ORDER.includes(p.step) && !PIPELINE_STEPS.includes(p.step))
-    const tail = extra ? live(extra.step) : fact(timings?.totalMs != null ? `${formatElapsed(timings.totalMs)} active` : null)
+    const tail = extra ? live(extra.step) : row.next ? upNext(row.next) : fact(timings?.totalMs != null ? `${formatElapsed(timings.totalMs)} active` : null)
     return [fact(row.status ? row.statusLabel : 'Done'), count, tail].filter(Boolean)
   }
   // The task count stands in for a finished tasks step, so it is not also named as done.
   const done = PIPELINE_STEPS.filter(s => steps[s] === 'completed' && !(s === 'tasks' && counted)).pop()
   const running = PIPELINE_STEPS.find(s => steps[s] === 'in-progress')
   const next = running ? null : PIPELINE_STEPS.find(s => steps[s] === 'not-started')
+  if (row.planQuestion) return [{ text: 'Plan waits for your answer', running: false, next: true }]
+  if (row.split) return [{ text: 'Split into slices', running: false }]
   return [fact(done ? `${cap(done)} done` : null), count, live(running), upNext(next)].filter(Boolean)
 }
 
@@ -147,25 +152,6 @@ function fileNotes(step, row, folder, now, recorded, settledAt) {
 export function stepDocument(row, step) {
   const file = { specify: row.files?.spec, plan: row.files?.plan, tasks: row.files?.tasks, implement: row.files?.tasks }[step]
   return file ? `${row.id}/${file}` : null
-}
-
-const WINDOWED_EDITORS = ['code', 'code-insiders', 'codium', 'cursor', 'windsurf', 'zed', 'subl', 'mate', 'idea', 'webstorm', 'fleet']
-
-/** The commands that could open a file in an editor window, in the order to try them: $VISUAL or $EDITOR, the editor whose terminal this is, VS Code, then the system's opener. */
-export function editorCommands(path, env = {}) {
-  const commands = []
-  const add = argv => {
-    if (!commands.some(c => c[0] === argv[0])) commands.push(argv)
-  }
-  for (const set of [env.visual, env.editor]) {
-    const [bin, ...flags] = String(set ?? '').trim().split(/\s+/)
-    const name = bin.split(/[\\/]/).pop().replace(/\.(exe|cmd)$/i, '')
-    // vim and its kind need the terminal the pane is drawn in, so only an editor with a window of its own is run, and never told to wait.
-    if (WINDOWED_EDITORS.includes(name)) add([bin, ...flags.filter(f => f !== '-w' && f !== '--wait'), path])
-  }
-  if (/vscode|cursor/i.test(env.termProgram ?? '')) add([env.cursor || /cursor/i.test(env.termProgram) ? 'cursor' : 'code', path])
-  for (const bin of ['code', 'open', 'xdg-open']) add([bin, path])
-  return commands
 }
 
 /** A markdown link that shows a workspace path and points at the file itself, for a terminal that opens file links; null off POSIX paths. */
@@ -274,19 +260,67 @@ const short = (value, max) => {
 }
 const plural = (n, one, many = one + 's') => `${n} ${n === 1 ? one : many}`
 const list = value => (Array.isArray(value) ? value : [])
-const names = value => (Array.isArray(value) ? value : typeof value === 'string' ? value.split(',') : []).map(v => String(v).trim()).filter(Boolean)
+const viewerState = ctx => {
+  try { return deriveViewerState(ctx) } catch { return {} /* a malformed record still shows what it holds */ }
+}
 
-/** What the Overview tab shows, each part only when the record has it; null with no record. */
-export function overviewModel(row, ctx) {
+/** The test files the record's requirements name, for the caller to look for. */
+export function testFiles(ctx) {
+  const files = new Set()
+  if (ctx) markMissingTests(viewerState(ctx).coverage, path => files.add(path))
+  return [...files]
+}
+
+/** The Overview's count of covered requirements, then the ones in doubt; null when the record maps none. */
+function requirementsLine(vs, missing) {
+  const coverage = markMissingTests(vs.coverage, path => !missing.includes(path))
+  const { covered, coverageTotal } = heroStats({ coverage })
+  if (!coverageTotal) return null
+  const inDoubt = [['missing', 'with a test not found'], ['weak', 'weak'], ['assumed', 'assumed']]
+    .map(([state, words]) => [coverage.filter(row => coverageState(row) === state).length, words])
+    .filter(([n]) => n > 0)
+  return [`Requirements: ${covered}/${coverageTotal} covered`, ...inDoubt.map(([n, words]) => `${n} ${words}`)].join(SEP)
+}
+
+/** The specs linked to this one, oldest first: a line each, and one line for a branch the chain leaves out. */
+function chainLines(chain) {
+  if (!chain) return []
+  return layoutSpecChain(chain).map(item => {
+    if (item.kind === 'fold') return { text: clip(item.text), note: null, open: false }
+    const open = item.spec.folder === chain.open
+    const state = item.replaced ? 'replaced' : item.spec.status
+    return { text: [item.number, clip(item.spec.name)].filter(Boolean).join(' ') + (open ? ' (this spec)' : ''), note: clip([item.links, state].filter(Boolean).join(SEP)) || null, open }
+  })
+}
+
+/** The slices of a split change, in build order, with where each one stands. */
+function roadmapLines(roadmap) {
+  if (!roadmap) return null
+  const { open, parent, slices } = roadmap
+  const next = open === parent.folder ? nextSlice(slices) : null
+  return {
+    count: `${slicesDone(slices.map(s => s.status))} of ${slices.length} done`,
+    lines: [
+      ...(open === parent.folder ? [] : [{ text: `Part of ${clip(parent.name)}`, open: false }]),
+      ...slices.map(s => ({
+        text: [[specNumber(s), clip(s.name)].filter(Boolean).join(' ') + (s.folder === open ? ' (this spec)' : ''), s.status, s === next ? 'open this one next' : null].filter(Boolean).join(SEP),
+        open: s.folder === open,
+      })),
+    ],
+  }
+}
+
+/** What the Overview tab shows, each part only when the record has it; null with no record. `links` is what the other specs add, when the caller read them, and `missing` the named test files that are not there. */
+export function overviewModel(row, ctx, links = null, missing = []) {
   if (!ctx) return null
-  let vs = {}
-  try { vs = deriveViewerState(ctx) } catch { /* a malformed record still shows what it holds */ }
+  const vs = viewerState(ctx)
   const size = typeof ctx.size === 'string' ? ctx.size : typeof ctx.classification?.verdict === 'string' ? ctx.classification.verdict : null
   const facts = [
     size ? `Size: ${oneLine(size)}` : null,
     row?.workflow ? `Workflow: ${oneLine(row.workflow)}` : null,
     vs.source ? `Source: ${oneLine(vs.source)}` : null,
     vs.risk ? `Review depth: ${vs.risk.tier}` : null,
+    vs.amendments ? `Amended ${vs.amendments.length} ${vs.amendments.length === 1 ? 'time' : 'times'}, last: ${oneLine(vs.amendments.at(-1).what)}` : null,
   ].filter(Boolean)
   const decided = by => (by && !['ai', 'agent', 'extension'].includes(by) ? ` (decided by ${by})` : '')
   const decisions = (vs.decisions ?? list(ctx.decisions).map(d => (typeof d === 'string' ? { decision: d } : d ?? {})))
@@ -302,20 +336,23 @@ export function overviewModel(row, ctx) {
       return { what: clip(v?.what), result, failed, mark: failed ? (exit ? `failed (exit ${exit})` : 'failed') : null }
     })
     .filter(v => v.what)
-  const coverage = ctx.coverage && typeof ctx.coverage === 'object' ? Object.values(ctx.coverage).filter(entry => entry && typeof entry === 'object') : []
   const model = {
     intent: typeof ctx.intent === 'string' && ctx.intent.trim() ? clip(ctx.intent) : null,
     approach: typeof ctx.approach === 'string' && ctx.approach.trim() ? clip(ctx.approach) : null,
     facts: facts.length ? facts.join(SEP) : null,
     expectations: list(ctx.expectations).map(clip).filter(Boolean),
+    chain: chainLines(links?.specChain ?? vs.specChain),
+    roadmap: roadmapLines(links?.roadmap),
     decisions,
     verified,
-    concerns: list(ctx.concerns).map(c => clip(typeof c === 'string' ? c : c?.note)).filter(Boolean),
-    requirements: coverage.length
-      ? `Requirements: ${coverage.filter(entry => names(entry.tests).length > 0).length} covered by tests of ${coverage.length}`
-      : null,
+    checkedBy: vs.requirementsCheck ? `Requirements check: ${clip(requirementsCheckLine(vs.requirementsCheck))}` : null,
+    leastSure: vs.leastSure ? `Least sure about: ${clip(vs.leastSure)}` : null,
+    concerns: list(ctx.concerns).filter(c => !c?.resolved?.how).map(c => clip(typeof c === 'string' ? c : c?.note)).filter(Boolean),
+    checks: vs.verified?.length ? checksSummary(vs.verified) : null,
+    requirements: requirementsLine(vs, missing),
   }
   const empty = !model.intent && !model.approach && !model.facts && !model.requirements
+    && !model.checkedBy && !model.leastSure && !model.chain.length && !model.roadmap
     && !model.expectations.length && !model.decisions.length && !model.verified.length && !model.concerns.length
   return { ...model, empty }
 }
@@ -632,15 +669,20 @@ export function fileOverview(folder) {
   return { ...model, empty }
 }
 
-/** "Next: /speckit-plan", the command for the step that comes next; null once the spec is complete or its last step is running. */
+/** "Next: /speckit-plan", the command for the step that comes next; converge after Implement, and null once the spec is complete or converge runs. */
 export function nextStepLine(row, ctx, companionSkills = false) {
-  if (!row || row.done || row.steps.implement === 'completed') return null
+  if (!row || row.done || row.converging) return null
+  if (row.split) return 'Split into slices: open the next one'
+  if (row.checksRunning) return CHECKS_RUNNING.line
+  if (row.planQuestion) return `The plan waits for your answer: ${oneLine(row.planQuestion.question)}`
   const running = PIPELINE_STEPS.findIndex(s => row.steps[s] === 'in-progress')
   // A recorded step in flight was already started, so the step after it is next; without a record nothing says a step is done but its file.
   const step = ctx && running >= 0
-    ? PIPELINE_STEPS.slice(running + 1).find(s => row.steps[s] === 'not-started')
-    : PIPELINE_STEPS.find(s => row.steps[s] !== 'completed')
+    ? PIPELINE_STEPS.slice(running + 1).find(s => row.steps[s] === 'not-started') ?? (running === PIPELINE_STEPS.length - 1 ? 'converge' : null)
+    : row.next ?? PIPELINE_STEPS.find(s => row.steps[s] !== 'completed')
   if (!step) return null
+  // Spec Kit's own command, whichever workflow the spec runs.
+  if (step === 'converge') return 'Next: /speckit-converge'
   const companion = ctx ? /companion/i.test(row.workflow ?? '') : Boolean(companionSkills)
   return companion ? `Next: /speckit-companion-${step} ${row.id}` : `Next: /speckit-${step}`
 }
