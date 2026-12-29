@@ -4,6 +4,19 @@ Changes to the **Claude Code mod** are listed here. It is versioned on its own i
 
 ## [Unreleased]
 
+## [0.45.0] - 2026-12-28
+
+See which workflow built your spec, with the same words as VS Code.
+
+### Added
+
+- **See which workflow ran.** The **Overview** names the workflow, such as `turbo`, that built your spec. <!-- area: overview -->
+
+### Changed
+
+- **Meet the new mascot.** The mod's icon is the new moss creature, the same one you see in VS Code. <!-- area: install -->
+- **The same status words as VS Code.** A spec with its tasks written reads **Tasks Created**. <!-- area: pipeline -->
+
 ## [0.44.0] - 2026-12-27
 
 ### Added
